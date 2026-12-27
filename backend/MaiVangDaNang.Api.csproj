@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UserSecretsId>mai-vang-da-nang-api-8f3b2c1a</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="MaiVangDaNang.Tests\**" />
+    <Content Remove="MaiVangDaNang.Tests\**" />
+    <EmbeddedResource Remove="MaiVangDaNang.Tests\**" />
+    <None Remove="MaiVangDaNang.Tests\**" />
+  </ItemGroup>
+
+</Project>

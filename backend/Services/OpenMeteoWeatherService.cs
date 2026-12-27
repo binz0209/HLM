@@ -1,0 +1,176 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Net.Http.Json;
+using MaiVangDaNang.Api.Helpers;
+using MaiVangDaNang.Api.Models;
+using Microsoft.Extensions.Caching.Memory;
+
+namespace MaiVangDaNang.Api.Services;
+
+public sealed class OpenMeteoWeatherService : IOpenMeteoWeatherService
+{
+    private const double Latitude = 16.0544;
+    private const double Longitude = 108.2022;
+    private const double DefaultSunshineSeconds = 14400.0; // 4.0 hours
+    private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(3);
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> CacheLocks = new();
+
+    private readonly HttpClient _httpClient;
+    private readonly IMemoryCache _cache;
+    private readonly ILogger<OpenMeteoWeatherService> _logger;
+
+    public OpenMeteoWeatherService(
+        HttpClient httpClient,
+        IMemoryCache cache,
+        ILogger<OpenMeteoWeatherService> logger)
+    {
+        _httpClient = httpClient;
+        _cache = cache;
+        _logger = logger;
+    }
+
+    public async Task<WeatherDataset> GetDaNangWeatherDatasetAsync(CancellationToken cancellationToken = default)
+    {
+        var today = VietnameseLunarCalendar.GetVietnamToday();
+        var cacheKey = $"openmeteo_danang_dataset_{today:yyyy-MM-dd}";
+
+        if (_cache.TryGetValue(cacheKey, out WeatherDataset? cached) && cached is not null)
+        {
+            _logger.LogInformation("Cache HIT for {CacheKey}. Serving cached Da Nang weather dataset (0 Open-Meteo requests).", cacheKey);
+            return cached;
+        }
+
+        var gate = CacheLocks.GetOrAdd(cacheKey, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_cache.TryGetValue(cacheKey, out cached) && cached is not null)
+            {
+                _logger.LogInformation("Cache HIT for {CacheKey} after acquiring lock. Serving cached Da Nang weather dataset (0 Open-Meteo requests).", cacheKey);
+                return cached;
+            }
+
+            var archiveEnd = today.AddDays(-5);
+            var archiveStart = new DateOnly(today.Year - 11, 10, 1);
+
+            var forecastUrl = string.Create(
+                CultureInfo.InvariantCulture,
+                $"https://api.open-meteo.com/v1/forecast?latitude={Latitude}&longitude={Longitude}&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,sunshine_duration&timezone=Asia%2FBangkok&past_days=30&forecast_days=16");
+
+            var archiveUrl = string.Create(
+                CultureInfo.InvariantCulture,
+                $"https://archive-api.open-meteo.com/v1/archive?latitude={Latitude}&longitude={Longitude}&start_date={archiveStart:yyyy-MM-dd}&end_date={archiveEnd:yyyy-MM-dd}&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,sunshine_duration&timezone=Asia%2FBangkok");
+
+            _logger.LogInformation("Cache MISS for {CacheKey}. Fetching 1 forecast + 1 consolidated 10-year archive request from Open-Meteo...", cacheKey);
+
+            var forecastTask = FetchOpenMeteoAsync(forecastUrl, cancellationToken);
+            var archiveTask = FetchOpenMeteoAsync(archiveUrl, cancellationToken);
+
+            await Task.WhenAll(forecastTask, archiveTask);
+
+            var forecastMap = ParseDailySeries(await forecastTask, today, isForecastFeed: true);
+            var rawArchiveMap = ParseDailySeries(await archiveTask, today, isForecastFeed: false);
+
+            // Filter in memory via LINQ to retain only the relevant winter window (Oct–Mar)
+            var archiveMap = rawArchiveMap
+                .Where(kvp => kvp.Key.Month is >= 10 or <= 3)
+                .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+
+            var actualArchiveEnd = rawArchiveMap.Count > 0 ? rawArchiveMap.Keys.Max() : archiveEnd;
+
+            var dataset = new WeatherDataset
+            {
+                ForecastAndObserved = forecastMap,
+                HistoricalArchive = archiveMap,
+                TodayVietnam = today,
+                ArchiveEndDate = actualArchiveEnd
+            };
+
+            _cache.Set(cacheKey, dataset, new MemoryCacheEntryOptions
+            {
+                AbsoluteExpirationRelativeToNow = CacheTtl
+            });
+
+            return dataset;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task<OpenMeteoDailyResponse> FetchOpenMeteoAsync(string url, CancellationToken cancellationToken)
+    {
+        using var response = await _httpClient.GetAsync(url, cancellationToken);
+        response.EnsureSuccessStatusCode();
+
+        var data = await response.Content.ReadFromJsonAsync<OpenMeteoDailyResponse>(cancellationToken: cancellationToken);
+        if (data?.Daily is null || data.Daily.Time.Length == 0)
+        {
+            throw new InvalidOperationException($"Open-Meteo returned empty daily data for URL: {url}");
+        }
+
+        return data;
+    }
+
+    private static Dictionary<DateOnly, DailyWeatherPoint> ParseDailySeries(
+        OpenMeteoDailyResponse response,
+        DateOnly today,
+        bool isForecastFeed)
+    {
+        var result = new Dictionary<DateOnly, DailyWeatherPoint>();
+        var daily = response.Daily;
+        if (daily is null)
+        {
+            return result;
+        }
+
+        var count = daily.Time.Length;
+        double? lastTMax = null;
+        double? lastTMin = null;
+
+        for (var i = 0; i < count; i++)
+        {
+            if (!DateOnly.TryParseExact(daily.Time[i], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+            {
+                continue;
+            }
+
+            var tMax = i < daily.Temperature2mMax.Length ? daily.Temperature2mMax[i] : null;
+            var tMin = i < daily.Temperature2mMin.Length ? daily.Temperature2mMin[i] : null;
+
+            tMax ??= lastTMax;
+            tMin ??= lastTMin;
+
+            if (tMax is null || tMin is null)
+            {
+                continue;
+            }
+
+            lastTMax = tMax;
+            lastTMin = tMin;
+
+            var precipitation = i < daily.PrecipitationSum.Length ? (daily.PrecipitationSum[i] ?? 0.0) : 0.0;
+            var sunshineSeconds = i < daily.SunshineDuration.Length
+                ? (daily.SunshineDuration[i] ?? DefaultSunshineSeconds)
+                : DefaultSunshineSeconds;
+            var sunshineHours = Math.Clamp(sunshineSeconds / 3600.0, 0.0, 14.0);
+
+            var source = isForecastFeed
+                ? (date < today ? "Observed" : "Forecast")
+                : "Historical";
+
+            result[date] = new DailyWeatherPoint
+            {
+                Date = date,
+                TMax = Math.Round(tMax.Value, 2),
+                TMin = Math.Round(tMin.Value, 2),
+                Precipitation = Math.Round(Math.Max(0.0, precipitation), 2),
+                SunshineHours = Math.Round(sunshineHours, 2),
+                Source = source
+            };
+        }
+
+        return result;
+    }
+}
