@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using MaiVangDaNang.Api.Helpers;
 using MaiVangDaNang.Api.Models;
 using Microsoft.Extensions.Caching.Memory;
@@ -110,6 +111,18 @@ public sealed class OpenMeteoWeatherService : IOpenMeteoWeatherService
                     return stale;
                 }
 
+                var snapshot = await TryLoadSnapshotFallbackAsync(today, cancellationToken);
+                if (snapshot is not null)
+                {
+                    _logger.LogWarning(ex, "Live Open-Meteo unavailable (e.g. shared cloud IP HTTP 429); serving bundled real Open-Meteo Da Nang snapshot.");
+                    // Cache snapshot briefly (15 min) so we retry live Open-Meteo automatically when quota resets
+                    _cache.Set(cacheKey, snapshot, new MemoryCacheEntryOptions
+                    {
+                        AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(15)
+                    });
+                    return snapshot;
+                }
+
                 throw;
             }
         }
@@ -117,6 +130,47 @@ public sealed class OpenMeteoWeatherService : IOpenMeteoWeatherService
         {
             gate.Release();
         }
+    }
+
+    private static async Task<WeatherDataset?> TryLoadSnapshotFallbackAsync(DateOnly today, CancellationToken cancellationToken)
+    {
+        var dataDir = Path.Combine(AppContext.BaseDirectory, "Data");
+        var forecastPath = Path.Combine(dataDir, "danang_forecast_snapshot.json");
+        var archivePath = Path.Combine(dataDir, "danang_archive_snapshot.json");
+
+        if (!File.Exists(forecastPath) || !File.Exists(archivePath))
+        {
+            return null;
+        }
+
+        await using var fStream = File.OpenRead(forecastPath);
+        await using var aStream = File.OpenRead(archivePath);
+
+        var forecastData = await JsonSerializer.DeserializeAsync<OpenMeteoDailyResponse>(fStream, cancellationToken: cancellationToken);
+        var archiveData = await JsonSerializer.DeserializeAsync<OpenMeteoDailyResponse>(aStream, cancellationToken: cancellationToken);
+
+        if (forecastData?.Daily is null || archiveData?.Daily is null)
+        {
+            return null;
+        }
+
+        var forecastMap = ParseDailySeries(forecastData, today, isForecastFeed: true);
+        var archiveMap = ParseDailySeries(archiveData, today, isForecastFeed: false)
+            .Where(kvp => kvp.Key.Month is >= 10 or <= 3)
+            .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+
+        if (forecastMap.Count == 0 || archiveMap.Count == 0)
+        {
+            return null;
+        }
+
+        return new WeatherDataset
+        {
+            ForecastAndObserved = forecastMap,
+            HistoricalArchive = archiveMap,
+            TodayVietnam = today,
+            ArchiveEndDate = archiveMap.Keys.Max()
+        };
     }
 
     private async Task<OpenMeteoDailyResponse> FetchOpenMeteoWithRetryAsync(
@@ -142,10 +196,19 @@ public sealed class OpenMeteoWeatherService : IOpenMeteoWeatherService
                         null,
                         response.StatusCode);
 
+                    var retryAfter = response.Headers.RetryAfter?.Delta;
+                    // Fail fast when Open-Meteo sends a long daily-quota Retry-After (e.g., 13+ hours on shared cloud IPs)
+                    if (retryAfter.HasValue && retryAfter.Value > TimeSpan.FromSeconds(10))
+                    {
+                        _logger.LogWarning(
+                            "Open-Meteo {Feed} returned HTTP {StatusCode} with long Retry-After ({Seconds}s). Failing fast.",
+                            feedName, (int)response.StatusCode, (int)retryAfter.Value.TotalSeconds);
+                        throw lastError;
+                    }
+
                     if (attempt < MaxRetries)
                     {
-                        var delay = response.Headers.RetryAfter?.Delta
-                            ?? TimeSpan.FromSeconds(Math.Min(10, 1.5 * attempt));
+                        var delay = retryAfter ?? TimeSpan.FromSeconds(Math.Min(5, 1.5 * attempt));
                         _logger.LogWarning(
                             "Open-Meteo {Feed} returned HTTP {StatusCode} (attempt {Attempt}/{Max}). Retrying in {DelayMs}ms...",
                             feedName, (int)response.StatusCode, attempt, MaxRetries, (int)delay.TotalMilliseconds);
