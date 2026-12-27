@@ -57,9 +57,10 @@ public sealed class MaiController : ControllerBase
         catch (HttpRequestException ex)
         {
             _logger.LogError(ex, "Failed to reach Open-Meteo API.");
+            var codeHint = ex.StatusCode.HasValue ? $" (HTTP {(int)ex.StatusCode.Value})" : string.Empty;
             return Problem(
                 title: "Dịch vụ thời tiết Open-Meteo tạm thời không khả dụng",
-                detail: "Không thể kết nối Open-Meteo API để lấy dữ liệu thời tiết Đà Nẵng. Vui lòng thử lại sau.",
+                detail: $"Không thể kết nối Open-Meteo API{codeHint} để lấy dữ liệu thời tiết Đà Nẵng. Vui lòng thử lại sau.",
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
         catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
@@ -100,9 +101,10 @@ public sealed class MaiController : ControllerBase
         catch (HttpRequestException ex)
         {
             _logger.LogError(ex, "Failed to reach Open-Meteo API during compare.");
+            var codeHint = ex.StatusCode.HasValue ? $" (HTTP {(int)ex.StatusCode.Value})" : string.Empty;
             return Problem(
                 title: "Dịch vụ thời tiết Open-Meteo tạm thời không khả dụng",
-                detail: "Không thể kết nối Open-Meteo API để lấy dữ liệu thời tiết Đà Nẵng. Vui lòng thử lại sau.",
+                detail: $"Không thể kết nối Open-Meteo API{codeHint} để lấy dữ liệu thời tiết Đà Nẵng. Vui lòng thử lại sau.",
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
         catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
@@ -153,9 +155,10 @@ public sealed class MaiController : ControllerBase
         catch (HttpRequestException ex)
         {
             _logger.LogError(ex, "Failed to reach Open-Meteo API during explain.");
+            var codeHint = ex.StatusCode.HasValue ? $" (HTTP {(int)ex.StatusCode.Value})" : string.Empty;
             return Problem(
                 title: "Dịch vụ thời tiết Open-Meteo tạm thời không khả dụng",
-                detail: "Không thể kết nối Open-Meteo API để lấy dữ liệu thời tiết Đà Nẵng. Vui lòng thử lại sau.",
+                detail: $"Không thể kết nối Open-Meteo API{codeHint} để lấy dữ liệu thời tiết Đà Nẵng. Vui lòng thử lại sau.",
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
         catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)

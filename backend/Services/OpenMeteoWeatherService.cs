@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Net;
 using System.Net.Http.Json;
 using MaiVangDaNang.Api.Helpers;
 using MaiVangDaNang.Api.Models;
@@ -12,7 +13,10 @@ public sealed class OpenMeteoWeatherService : IOpenMeteoWeatherService
     private const double Latitude = 16.0544;
     private const double Longitude = 108.2022;
     private const double DefaultSunshineSeconds = 14400.0; // 4.0 hours
+    private const string LastGoodCacheKey = "openmeteo_danang_dataset_last_good";
+    private const int MaxRetries = 3;
     private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(3);
+    private static readonly TimeSpan LastGoodTtl = TimeSpan.FromDays(7);
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> CacheLocks = new();
 
     private readonly HttpClient _httpClient;
@@ -61,37 +65,53 @@ public sealed class OpenMeteoWeatherService : IOpenMeteoWeatherService
                 CultureInfo.InvariantCulture,
                 $"https://archive-api.open-meteo.com/v1/archive?latitude={Latitude}&longitude={Longitude}&start_date={archiveStart:yyyy-MM-dd}&end_date={archiveEnd:yyyy-MM-dd}&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,sunshine_duration&timezone=Asia%2FBangkok");
 
-            _logger.LogInformation("Cache MISS for {CacheKey}. Fetching 1 forecast + 1 consolidated 10-year archive request from Open-Meteo...", cacheKey);
+            _logger.LogInformation("Cache MISS for {CacheKey}. Fetching forecast then consolidated 10-year archive from Open-Meteo...", cacheKey);
 
-            var forecastTask = FetchOpenMeteoAsync(forecastUrl, cancellationToken);
-            var archiveTask = FetchOpenMeteoAsync(archiveUrl, cancellationToken);
-
-            await Task.WhenAll(forecastTask, archiveTask);
-
-            var forecastMap = ParseDailySeries(await forecastTask, today, isForecastFeed: true);
-            var rawArchiveMap = ParseDailySeries(await archiveTask, today, isForecastFeed: false);
-
-            // Filter in memory via LINQ to retain only the relevant winter window (Oct–Mar)
-            var archiveMap = rawArchiveMap
-                .Where(kvp => kvp.Key.Month is >= 10 or <= 3)
-                .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
-
-            var actualArchiveEnd = rawArchiveMap.Count > 0 ? rawArchiveMap.Keys.Max() : archiveEnd;
-
-            var dataset = new WeatherDataset
+            try
             {
-                ForecastAndObserved = forecastMap,
-                HistoricalArchive = archiveMap,
-                TodayVietnam = today,
-                ArchiveEndDate = actualArchiveEnd
-            };
+                // Fetch sequentially to avoid simultaneous burst rate-limiting (HTTP 429) on shared cloud IPs
+                var forecastResponse = await FetchOpenMeteoWithRetryAsync(forecastUrl, "forecast", cancellationToken);
+                var archiveResponse = await FetchOpenMeteoWithRetryAsync(archiveUrl, "archive", cancellationToken);
 
-            _cache.Set(cacheKey, dataset, new MemoryCacheEntryOptions
+                var forecastMap = ParseDailySeries(forecastResponse, today, isForecastFeed: true);
+                var rawArchiveMap = ParseDailySeries(archiveResponse, today, isForecastFeed: false);
+
+                // Filter in memory via LINQ to retain only the relevant winter window (Oct–Mar)
+                var archiveMap = rawArchiveMap
+                    .Where(kvp => kvp.Key.Month is >= 10 or <= 3)
+                    .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+
+                var actualArchiveEnd = rawArchiveMap.Count > 0 ? rawArchiveMap.Keys.Max() : archiveEnd;
+
+                var dataset = new WeatherDataset
+                {
+                    ForecastAndObserved = forecastMap,
+                    HistoricalArchive = archiveMap,
+                    TodayVietnam = today,
+                    ArchiveEndDate = actualArchiveEnd
+                };
+
+                _cache.Set(cacheKey, dataset, new MemoryCacheEntryOptions
+                {
+                    AbsoluteExpirationRelativeToNow = CacheTtl
+                });
+                _cache.Set(LastGoodCacheKey, dataset, new MemoryCacheEntryOptions
+                {
+                    AbsoluteExpirationRelativeToNow = LastGoodTtl
+                });
+
+                return dataset;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidOperationException && !cancellationToken.IsCancellationRequested)
             {
-                AbsoluteExpirationRelativeToNow = CacheTtl
-            });
+                if (_cache.TryGetValue(LastGoodCacheKey, out WeatherDataset? stale) && stale is not null)
+                {
+                    _logger.LogWarning(ex, "Open-Meteo refresh failed; serving last-known-good cached dataset.");
+                    return stale;
+                }
 
-            return dataset;
+                throw;
+            }
         }
         finally
         {
@@ -99,18 +119,76 @@ public sealed class OpenMeteoWeatherService : IOpenMeteoWeatherService
         }
     }
 
-    private async Task<OpenMeteoDailyResponse> FetchOpenMeteoAsync(string url, CancellationToken cancellationToken)
+    private async Task<OpenMeteoDailyResponse> FetchOpenMeteoWithRetryAsync(
+        string url,
+        string feedName,
+        CancellationToken cancellationToken)
     {
-        using var response = await _httpClient.GetAsync(url, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        Exception? lastError = null;
 
-        var data = await response.Content.ReadFromJsonAsync<OpenMeteoDailyResponse>(cancellationToken: cancellationToken);
-        if (data?.Daily is null || data.Daily.Time.Length == 0)
+        for (var attempt = 1; attempt <= MaxRetries; attempt++)
         {
-            throw new InvalidOperationException($"Open-Meteo returned empty daily data for URL: {url}");
+            try
+            {
+                using var response = await _httpClient.GetAsync(url, cancellationToken);
+
+                if (response.StatusCode is HttpStatusCode.TooManyRequests
+                    or HttpStatusCode.BadGateway
+                    or HttpStatusCode.ServiceUnavailable
+                    or HttpStatusCode.GatewayTimeout)
+                {
+                    lastError = new HttpRequestException(
+                        $"Open-Meteo {feedName} returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}).",
+                        null,
+                        response.StatusCode);
+
+                    if (attempt < MaxRetries)
+                    {
+                        var delay = response.Headers.RetryAfter?.Delta
+                            ?? TimeSpan.FromSeconds(Math.Min(10, 1.5 * attempt));
+                        _logger.LogWarning(
+                            "Open-Meteo {Feed} returned HTTP {StatusCode} (attempt {Attempt}/{Max}). Retrying in {DelayMs}ms...",
+                            feedName, (int)response.StatusCode, attempt, MaxRetries, (int)delay.TotalMilliseconds);
+                        await Task.Delay(delay, cancellationToken);
+                        continue;
+                    }
+
+                    throw lastError;
+                }
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    throw new HttpRequestException(
+                        $"Open-Meteo {feedName} returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}).",
+                        null,
+                        response.StatusCode);
+                }
+
+                var data = await response.Content.ReadFromJsonAsync<OpenMeteoDailyResponse>(cancellationToken: cancellationToken);
+                if (data?.Daily is null || data.Daily.Time.Length == 0)
+                {
+                    throw new InvalidOperationException($"Open-Meteo {feedName} returned empty daily data.");
+                }
+
+                return data;
+            }
+            catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested && attempt < MaxRetries)
+            {
+                lastError = ex;
+                var delay = TimeSpan.FromSeconds(2 * attempt);
+                _logger.LogWarning("Open-Meteo {Feed} timed out (attempt {Attempt}/{Max}). Retrying in {DelayMs}ms...", feedName, attempt, MaxRetries, (int)delay.TotalMilliseconds);
+                await Task.Delay(delay, cancellationToken);
+            }
+            catch (HttpRequestException ex) when (attempt < MaxRetries && ex.StatusCode is null)
+            {
+                lastError = ex;
+                var delay = TimeSpan.FromSeconds(2 * attempt);
+                _logger.LogWarning(ex, "Open-Meteo {Feed} network error (attempt {Attempt}/{Max}). Retrying in {DelayMs}ms...", feedName, attempt, MaxRetries, (int)delay.TotalMilliseconds);
+                await Task.Delay(delay, cancellationToken);
+            }
         }
 
-        return data;
+        throw lastError ?? new HttpRequestException($"Failed to fetch Open-Meteo {feedName} after {MaxRetries} attempts.");
     }
 
     private static Dictionary<DateOnly, DailyWeatherPoint> ParseDailySeries(

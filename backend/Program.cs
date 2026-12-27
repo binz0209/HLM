@@ -23,7 +23,7 @@ builder.Services.AddMemoryCache();
 
 builder.Services.AddHttpClient<IOpenMeteoWeatherService, OpenMeteoWeatherService>(client =>
 {
-    client.Timeout = TimeSpan.FromSeconds(25);
+    client.Timeout = TimeSpan.FromSeconds(60);
     client.DefaultRequestHeaders.UserAgent.ParseAdd("MaiVangDaNang/1.0");
 });
 
